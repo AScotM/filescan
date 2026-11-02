@@ -939,5 +939,383 @@ def main() -> int:
         return 1
 
 
+
+import stat
+import struct
+import zlib
+import statistics
+import fnmatch
+import concurrent.futures
+import datetime
+
+SIGNATURES = (
+    (0, b"\x7fELF", "ELF executable or shared object"),
+    (0, b"MZ", "DOS/PE executable"),
+    (0, b"\x1f\x8b\x08", "gzip compressed stream"),
+    (0, b"PK\x03\x04", "ZIP archive"),
+    (0, b"PK\x05\x06", "empty ZIP archive"),
+    (0, b"%PDF-", "PDF document"),
+    (0, b"\x89PNG\r\n\x1a\n", "PNG image"),
+    (0, b"\xff\xd8\xff", "JPEG image"),
+    (0, b"GIF87a", "GIF image"),
+    (0, b"GIF89a", "GIF image"),
+    (0, b"RIFF", "RIFF container"),
+    (0, b"OggS", "Ogg multimedia stream"),
+    (0, b"SQLite format 3\x00", "SQLite database"),
+    (0, b"\x28\xb5\x2f\xfd", "Zstandard stream"),
+    (0, b"BZh", "bzip2 stream"),
+    (0, b"\xfd7zXZ\x00", "XZ stream"),
+    (0, b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
+    (0, b"Rar!\x1a\x07", "RAR archive"),
+    (0, b"\x00asm", "WebAssembly module"),
+    (0, b"\xca\xfe\xba\xbe", "Java class or Mach-O universal binary"),
+    (257, b"ustar", "TAR archive"),
+    (0, b"\x00\x00\x01\x00", "Windows icon"),
+    (0, b"II*\x00", "TIFF little-endian image"),
+    (0, b"MM\x00*", "TIFF big-endian image"),
+    (0, b"fLaC", "FLAC audio"),
+    (0, b"ID3", "MP3 with ID3 metadata"),
+    (0, b"\x00\x00\x00\x18ftyp", "ISO base media container"),
+)
+
+
+def detect_signatures(head):
+    return [{"offset": offset, "description": description, "signature": signature.hex()}
+            for offset, signature, description in SIGNATURES
+            if head[offset:offset + len(signature)] == signature]
+
+
+def read_extended_attributes(path, follow=True):
+    result = {}
+    if not hasattr(os, "listxattr"):
+        return result
+    try:
+        names = os.listxattr(path, follow_symlinks=follow)
+    except (OSError, TypeError):
+        return result
+    for name in names:
+        try:
+            value = os.getxattr(path, name, follow_symlinks=follow)
+            result[name] = {"length": len(value), "sha256": hashlib.sha256(value).hexdigest(),
+                            "preview_hex": value[:64].hex()}
+        except (OSError, TypeError) as exc:
+            result[name] = {"error": str(exc)}
+    return result
+
+
+def file_metadata(path, follow=True):
+    st = os.stat(path, follow_symlinks=follow)
+    mode = st.st_mode
+    kind = ("regular" if stat.S_ISREG(mode) else "directory" if stat.S_ISDIR(mode)
+            else "symlink" if stat.S_ISLNK(mode) else "fifo" if stat.S_ISFIFO(mode)
+            else "socket" if stat.S_ISSOCK(mode) else "block" if stat.S_ISBLK(mode)
+            else "character" if stat.S_ISCHR(mode) else "unknown")
+    return {
+        "kind": kind, "mode_octal": oct(stat.S_IMODE(mode)),
+        "mode_symbolic": stat.filemode(mode), "uid": st.st_uid, "gid": st.st_gid,
+        "inode": st.st_ino, "device": st.st_dev, "hardlinks": st.st_nlink,
+        "size": st.st_size, "allocated_bytes": getattr(st, "st_blocks", 0) * 512,
+        "block_size": getattr(st, "st_blksize", None),
+        "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns,
+        "atime_ns": st.st_atime_ns,
+        "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).isoformat(),
+        "ctime_utc": datetime.datetime.fromtimestamp(st.st_ctime, datetime.timezone.utc).isoformat(),
+        "xattrs": read_extended_attributes(path, follow),
+    }
+
+
+def hash_file_stream(path, block_size=1024 * 1024):
+    algorithms = {name: hashlib.new(name) for name in ("sha256", "sha512", "blake2b", "md5")}
+    crc = 0
+    count = 0
+    with open(path, "rb") as stream:
+        while True:
+            block = stream.read(block_size)
+            if not block:
+                break
+            count += len(block)
+            crc = zlib.crc32(block, crc)
+            for algorithm in algorithms.values():
+                algorithm.update(block)
+    return {**{name: algorithm.hexdigest() for name, algorithm in algorithms.items()},
+            "crc32": f"{crc:08x}", "bytes_hashed": count}
+
+
+def entropy_from_counts(counts, total):
+    if total <= 0:
+        return 0.0
+    return -sum((count / total) * math.log2(count / total) for count in counts if count)
+
+
+def scan_blocks(path, block_size=65536, max_blocks=2048):
+    if block_size < 1 or max_blocks < 1:
+        raise ValueError("block size and maximum blocks must be positive")
+    blocks = []
+    totals = [0] * 256
+    total_size = 0
+    highest = None
+    lowest = None
+    zero_blocks = 0
+    with open(path, "rb") as stream:
+        index = 0
+        while True:
+            data = stream.read(block_size)
+            if not data:
+                break
+            size = len(data)
+            counts = Counter(data)
+            entropy = entropy_from_counts(counts.values(), size)
+            zeros = counts.get(0, 0)
+            for byte, amount in counts.items():
+                totals[byte] += amount
+            total_size += size
+            if zeros == size:
+                zero_blocks += 1
+            record = {"index": index, "offset": index * block_size, "size": size,
+                      "entropy": round(entropy, 6), "null_ratio": round(zeros / size, 6),
+                      "unique_bytes": len(counts), "sha256": hashlib.sha256(data).hexdigest(),
+                      "compressibility": round(len(zlib.compress(data, 1)) / size, 6)}
+            if highest is None or entropy > highest["entropy"]:
+                highest = record
+            if lowest is None or entropy < lowest["entropy"]:
+                lowest = record
+            if len(blocks) < max_blocks:
+                blocks.append(record)
+            index += 1
+    entropies = [item["entropy"] for item in blocks]
+    return {"block_size": block_size, "block_count": index,
+            "blocks_retained": len(blocks), "blocks_omitted": index - len(blocks),
+            "zero_blocks": zero_blocks, "bytes_processed": total_size,
+            "whole_file_entropy": entropy_from_counts(totals, total_size),
+            "min_entropy_block": lowest, "max_entropy_block": highest,
+            "sample_mean_entropy": statistics.fmean(entropies) if entropies else 0.0,
+            "sample_stddev_entropy": statistics.pstdev(entropies) if len(entropies) > 1 else 0.0,
+            "blocks": blocks}
+
+
+def inspect_elf(path):
+    with open(path, "rb") as stream:
+        header = stream.read(64)
+    if len(header) < 20 or header[:4] != b"\x7fELF":
+        return None
+    cls = {1: "ELF32", 2: "ELF64"}.get(header[4], "unknown")
+    endian = {1: "little", 2: "big"}.get(header[5], "unknown")
+    if endian == "unknown":
+        return {"class": cls, "endianness": endian}
+    prefix = "<" if endian == "little" else ">"
+    return {"class": cls, "endianness": endian, "osabi": header[7],
+            "type": struct.unpack_from(prefix + "H", header, 16)[0],
+            "machine": struct.unpack_from(prefix + "H", header, 18)[0],
+            "version": header[6]}
+
+
+def inspect_png(path):
+    with open(path, "rb") as stream:
+        data = stream.read(33)
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return None
+    width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", data[16:29])
+    return {"width": width, "height": height, "bit_depth": depth, "color_type": color,
+            "compression": compression, "filter": filtering, "interlace": interlace}
+
+
+def inspect_pdf(path):
+    with open(path, "rb") as stream:
+        data = stream.read(32)
+    if not data.startswith(b"%PDF-"):
+        return None
+    return {"header": data.splitlines()[0].decode("ascii", "replace")}
+
+
+def inspect_zip(path):
+    import zipfile
+    if not zipfile.is_zipfile(path):
+        return None
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        return {"entries": len(entries), "compressed_bytes": sum(e.compress_size for e in entries),
+                "uncompressed_bytes": sum(e.file_size for e in entries),
+                "encrypted_entries": sum(bool(e.flag_bits & 1) for e in entries),
+                "names_preview": [e.filename for e in entries[:25]]}
+
+
+def inspect_structure(path):
+    with open(path, "rb") as stream:
+        head = stream.read(4096)
+    result = {"signatures": detect_signatures(head)}
+    for name, fn in (("elf", inspect_elf), ("png", inspect_png),
+                     ("pdf", inspect_pdf), ("zip", inspect_zip)):
+        try:
+            value = fn(path)
+            if value is not None:
+                result[name] = value
+        except (OSError, ValueError, EOFError, RuntimeError) as exc:
+            result[name + "_error"] = str(exc)
+    return result
+
+
+def sparse_extents(path, max_extents=4096):
+    if not hasattr(os, "SEEK_HOLE") or not hasattr(os, "SEEK_DATA"):
+        return {"supported": False, "reason": "SEEK_HOLE/SEEK_DATA unavailable"}
+    extents = []
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.fstat(fd).st_size
+        offset = 0
+        while offset < size and len(extents) < max_extents:
+            try:
+                data_offset = os.lseek(fd, offset, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == 6:
+                    extents.append({"kind": "hole", "start": offset, "end": size})
+                    offset = size
+                    break
+                raise
+            if data_offset > offset:
+                extents.append({"kind": "hole", "start": offset, "end": data_offset})
+            try:
+                hole_offset = os.lseek(fd, data_offset, os.SEEK_HOLE)
+            except OSError as exc:
+                if exc.errno == 6:
+                    hole_offset = size
+                else:
+                    raise
+            hole_offset = min(hole_offset, size)
+            extents.append({"kind": "data", "start": data_offset, "end": hole_offset})
+            if hole_offset <= offset:
+                break
+            offset = hole_offset
+        return {"supported": True, "extents": extents, "truncated": offset < size,
+                "hole_bytes": sum(x["end"] - x["start"] for x in extents if x["kind"] == "hole")}
+    except OSError as exc:
+        return {"supported": False, "reason": str(exc)}
+    finally:
+        os.close(fd)
+
+
+def deep_audit(path, block_size=65536, max_blocks=2048, do_hash=True, do_sparse=True):
+    metadata = file_metadata(path)
+    result = {"path": path, "metadata": metadata}
+    if metadata["kind"] != "regular":
+        return result
+    result["structure"] = inspect_structure(path)
+    result["blocks"] = scan_blocks(path, block_size, max_blocks)
+    if do_hash:
+        result["hashes"] = hash_file_stream(path)
+    if do_sparse:
+        result["sparse"] = sparse_extents(path)
+    return result
+
+
+def compare_files(left, right, block_size=65536, max_differences=64):
+    if block_size < 1 or max_differences < 0:
+        raise ValueError("invalid comparison limits")
+    a = file_metadata(left)
+    b = file_metadata(right)
+    if a["kind"] != "regular" or b["kind"] != "regular":
+        raise ValueError("comparison requires two regular files")
+    differences = []
+    different_blocks = 0
+    compared_blocks = 0
+    first_difference = None
+    with open(left, "rb") as lf, open(right, "rb") as rf:
+        while True:
+            x = lf.read(block_size)
+            y = rf.read(block_size)
+            if not x and not y:
+                break
+            if x != y:
+                different_blocks += 1
+                if first_difference is None:
+                    for j in range(min(len(x), len(y))):
+                        if x[j] != y[j]:
+                            first_difference = compared_blocks * block_size + j
+                            break
+                    if first_difference is None:
+                        first_difference = compared_blocks * block_size + min(len(x), len(y))
+                if len(differences) < max_differences:
+                    differences.append({"block": compared_blocks,
+                                        "offset": compared_blocks * block_size,
+                                        "left_sha256": hashlib.sha256(x).hexdigest(),
+                                        "right_sha256": hashlib.sha256(y).hexdigest(),
+                                        "left_size": len(x), "right_size": len(y)})
+            compared_blocks += 1
+    return {"left": left, "right": right, "left_size": a["size"],
+            "right_size": b["size"], "identical": different_blocks == 0,
+            "compared_blocks": compared_blocks, "different_blocks": different_blocks,
+            "first_difference_offset": first_difference,
+            "differences_retained": differences, "differences_omitted": different_blocks - len(differences)}
+
+
+def directory_inventory(root, pattern="*", max_files=10000, follow_symlinks=False):
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        raise ValueError("inventory root must be a directory")
+    entries = []
+    failures = []
+    total_size = 0
+    for current, dirs, names in os.walk(root, followlinks=follow_symlinks):
+        dirs.sort()
+        names.sort()
+        if not follow_symlinks:
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))]
+        for name in names:
+            if not fnmatch.fnmatch(name, pattern):
+                continue
+            path = os.path.join(current, name)
+            try:
+                if not os.path.isfile(path) or (os.path.islink(path) and not follow_symlinks):
+                    continue
+                meta = file_metadata(path)
+                entries.append({"path": os.path.relpath(path, root), "size": meta["size"],
+                                "mtime_ns": meta["mtime_ns"], "mode": meta["mode_octal"],
+                                "inode": meta["inode"]})
+                total_size += meta["size"]
+            except OSError as exc:
+                failures.append({"path": path, "error": str(exc)})
+            if len(entries) >= max_files:
+                return {"root": root, "entries": entries, "total_size": total_size,
+                        "failures": failures, "truncated": True}
+    return {"root": root, "entries": entries, "total_size": total_size,
+            "failures": failures, "truncated": False}
+
+
+def advanced_main(argv):
+    parser = argparse.ArgumentParser(prog="file-structure-scanner")
+    sub = parser.add_subparsers(dest="command", required=True)
+    audit = sub.add_parser("audit", help="Deep forensic analysis of one file")
+    audit.add_argument("path")
+    audit.add_argument("--block-size", type=int, default=65536)
+    audit.add_argument("--max-blocks", type=int, default=2048)
+    audit.add_argument("--no-hash", action="store_true")
+    audit.add_argument("--no-sparse", action="store_true")
+    comp = sub.add_parser("compare", help="Bytewise block comparison of two files")
+    comp.add_argument("left")
+    comp.add_argument("right")
+    comp.add_argument("--block-size", type=int, default=65536)
+    comp.add_argument("--max-differences", type=int, default=64)
+    inv = sub.add_parser("inventory", help="Bounded directory inventory")
+    inv.add_argument("directory")
+    inv.add_argument("--pattern", default="*")
+    inv.add_argument("--max-files", type=int, default=10000)
+    inv.add_argument("--follow-symlinks", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "audit":
+            result = deep_audit(args.path, args.block_size, args.max_blocks,
+                                not args.no_hash, not args.no_sparse)
+        elif args.command == "compare":
+            result = compare_files(args.left, args.right, args.block_size, args.max_differences)
+        else:
+            result = directory_inventory(args.directory, args.pattern, args.max_files, args.follow_symlinks)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("audit", "compare", "inventory"):
+        raise SystemExit(advanced_main(sys.argv[1:]))
     raise SystemExit(main())
