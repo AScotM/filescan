@@ -82,6 +82,15 @@ class FileStructureScanner:
             except (OSError, RuntimeError):
                 resolved_path = target
 
+        if target.is_symlink() and not self.follow_symlinks:
+            return FileReport(
+                path=original_path, exists=True, size=0, sha256=None,
+                is_binary=None, printable_ratio=None, null_byte_ratio=None,
+                entropy=None, unique_bytes=None, longest_byte_run=None,
+                line_count=None, empty_line_count=None, avg_line_length=None,
+                top_bytes=[], chunk_entropy=[], notes=["symbolic link (not followed)"],
+            )
+
         if not resolved_path.exists():
             return FileReport(
                 path=original_path,
@@ -307,7 +316,8 @@ class FileStructureScanner:
                             hasher.update(chunk)
                             
                             chunk_entropy = self._shannon_entropy(chunk)
-                            chunk_entropy_list.append(
+                            if len(chunk_entropy_list) < 10000:
+                                chunk_entropy_list.append(
                                 ChunkEntropy(
                                     offset=offset,
                                     size=chunk_size,
@@ -420,6 +430,8 @@ class FileStructureScanner:
         
         self._add_notes(notes, size, total_entropy, null_byte_ratio, is_binary_result, None)
         notes.append("processed using memory-mapped chunk scanning")
+        if (size + self.chunk_size - 1) // self.chunk_size > 10000:
+            notes.append("chunk entropy output limited to first 10000 chunks")
         
         longest_run_result = longest_run if longest_run > 0 else 0
 
@@ -765,7 +777,7 @@ def print_report(report: FileReport, show_chunks: bool = False, verbose: bool = 
 
     if report.top_bytes and (verbose or len(report.top_bytes) > 0):
         print("\nTop bytes:")
-        for item in report.top_bytes[:self.max_top_bytes]:
+        for item in report.top_bytes:
             char_display = f"'{item['char']}'" if len(item['char']) == 1 else item['char']
             print(
                 f"  {item['hex']:>4} ({char_display:>4})  "
