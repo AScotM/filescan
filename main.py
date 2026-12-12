@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Read-only Linux file structure and integrity analysis."""
 
 import argparse
 import hashlib
 import json
 import math
-import mmap
+import codecs
+import errno
+import re
+import unittest
+import tempfile
+from contextlib import contextmanager
 import sys
 import os
 from collections import Counter
@@ -58,492 +65,54 @@ class FileStructureScanner:
 
         self.chunk_size = chunk_size
         self.max_top_bytes = max_top_bytes
+        # Legacy CLI option retained; all scans now stream.
         self.stream_threshold = stream_threshold
         self.follow_symlinks = follow_symlinks
-        self._magic_available = None
-
-    def _check_magic(self) -> bool:
-        if self._magic_available is None:
-            try:
-                import magic
-                self._magic_available = True
-            except ImportError:
-                self._magic_available = False
-        return self._magic_available
 
     def scan(self, path: str) -> FileReport:
-        original_path = path
-        target = Path(path)
-        
-        resolved_path = target
-        if self.follow_symlinks:
-            try:
-                resolved_path = target.resolve()
-            except (OSError, RuntimeError):
-                resolved_path = target
-
-        if target.is_symlink() and not self.follow_symlinks:
-            return FileReport(
-                path=original_path, exists=True, size=0, sha256=None,
-                is_binary=None, printable_ratio=None, null_byte_ratio=None,
-                entropy=None, unique_bytes=None, longest_byte_run=None,
-                line_count=None, empty_line_count=None, avg_line_length=None,
-                top_bytes=[], chunk_entropy=[], notes=["symbolic link (not followed)"],
-            )
-
-        if not resolved_path.exists():
-            return FileReport(
-                path=original_path,
-                exists=False,
-                size=0,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=["file does not exist"],
-            )
-
-        is_symlink = target.is_symlink()
-        if is_symlink and not self.follow_symlinks:
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=0,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=["symbolic link (not followed)"],
-            )
-
-        if not resolved_path.is_file():
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=0,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=["path is not a regular file"],
-            )
-
-        try:
-            size = resolved_path.stat().st_size
-        except OSError as e:
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=0,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=[f"cannot stat file: {e}"],
-            )
-        
-        if size == 0:
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=0,
-                sha256=hashlib.sha256(b"").hexdigest(),
-                is_binary=False,
-                printable_ratio=1.0,
-                null_byte_ratio=0.0,
-                entropy=0.0,
-                unique_bytes=0,
-                longest_byte_run=0,
-                line_count=0,
-                empty_line_count=0,
-                avg_line_length=0.0,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=["empty file"],
-                mime_type="application/x-empty",
-            )
-        
-        if size > self.stream_threshold:
-            return self._scan_large_file(original_path, str(resolved_path), size)
-        else:
-            return self._scan_small_file(original_path, str(resolved_path))
-
-    def _scan_small_file(self, original_path: str, resolved_path: str) -> FileReport:
-        target = Path(resolved_path)
-        
-        try:
-            data = target.read_bytes()
-        except MemoryError:
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=target.stat().st_size,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=["file too large for memory, use streaming mode"],
-            )
-        except PermissionError as e:
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=target.stat().st_size,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=[f"permission denied: {e}"],
-            )
-        
-        size = len(data)
-        notes: List[str] = []
-        
-        mime_type = self._detect_mime_type(resolved_path)
-        sha256 = self._sha256_bytes(data)
-        entropy = self._shannon_entropy(data)
-        unique_bytes = len(set(data))
-        printable_ratio = self._printable_ratio(data)
-        null_byte_ratio = data.count(0) / size if size > 0 else 0.0
-        is_binary = self._guess_binary(data, printable_ratio, null_byte_ratio)
-        longest_run = self._longest_byte_run(data)
-        top_bytes = self._top_bytes(data)
-        chunk_entropy = self._chunk_entropy(data)
-
-        line_count = None
-        empty_line_count = None
-        avg_line_length = None
-
-        if not is_binary:
-            text_metrics = self._text_metrics(data)
-            line_count = text_metrics.get("line_count")
-            empty_line_count = text_metrics.get("empty_line_count")
-            avg_line_length = text_metrics.get("avg_line_length")
-
-        self._add_notes(notes, size, entropy, null_byte_ratio, is_binary, data)
-
-        return FileReport(
-            path=original_path,
-            exists=True,
-            size=size,
-            sha256=sha256,
-            is_binary=is_binary,
-            printable_ratio=printable_ratio,
-            null_byte_ratio=null_byte_ratio,
-            entropy=entropy,
-            unique_bytes=unique_bytes,
-            longest_byte_run=longest_run,
-            line_count=line_count,
-            empty_line_count=empty_line_count,
-            avg_line_length=avg_line_length,
-            top_bytes=top_bytes,
-            chunk_entropy=chunk_entropy,
-            notes=notes,
-            mime_type=mime_type,
+        """Use the same bounded streaming implementation for every file size."""
+        result = FileReport(
+            path=path, exists=True, size=0, sha256=None,
+            is_binary=None, printable_ratio=None, null_byte_ratio=None,
+            entropy=None, unique_bytes=None, longest_byte_run=None,
+            line_count=None, empty_line_count=None, avg_line_length=None,
+            top_bytes=[], chunk_entropy=[], notes=[],
         )
-
-    def _scan_large_file(self, original_path: str, resolved_path: str, size: int) -> FileReport:
-        notes: List[str] = []
-        mime_type = self._detect_mime_type(resolved_path)
-        
-        hasher = hashlib.sha256()
-        byte_counts: Counter[int] = Counter()
-        null_byte_count = 0
-        printable_count = 0
-        total_bytes_processed = 0
-        longest_run = 0
-        current_run = 0
-        previous_byte: Optional[int] = None
-        chunk_entropy_list: List[ChunkEntropy] = []
-        
         try:
-            with open(resolved_path, "rb") as f:
-                try:
-                    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                        for offset in range(0, size, self.chunk_size):
-                            chunk = mm[offset:offset + self.chunk_size]
-                            chunk_size = len(chunk)
-                            total_bytes_processed += chunk_size
-                            
-                            hasher.update(chunk)
-                            
-                            chunk_entropy = self._shannon_entropy(chunk)
-                            if len(chunk_entropy_list) < 10000:
-                                chunk_entropy_list.append(
-                                ChunkEntropy(
-                                    offset=offset,
-                                    size=chunk_size,
-                                    entropy=chunk_entropy,
-                                )
-                            )
-                            
-                            byte_counts.update(chunk)
-                            
-                            null_byte_count += chunk.count(0)
-                            
-                            for byte in chunk:
-                                if byte in (9, 10, 13) or 32 <= byte <= 126:
-                                    printable_count += 1
-                            
-                            for byte in chunk:
-                                if byte == previous_byte:
-                                    current_run += 1
-                                    if current_run > longest_run:
-                                        longest_run = current_run
-                                else:
-                                    current_run = 1
-                                    previous_byte = byte
-                except mmap.error as e:
-                    notes.append(f"memory mapping failed: {e}")
-                    return FileReport(
-                        path=original_path,
-                        exists=True,
-                        size=size,
-                        sha256=None,
-                        is_binary=None,
-                        printable_ratio=None,
-                        null_byte_ratio=None,
-                        entropy=None,
-                        unique_bytes=None,
-                        longest_byte_run=None,
-                        line_count=None,
-                        empty_line_count=None,
-                        avg_line_length=None,
-                        top_bytes=[],
-                        chunk_entropy=[],
-                        notes=notes,
-                        mime_type=mime_type,
-                    )
-        except PermissionError as e:
-            notes.append(f"permission denied: {e}")
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=size,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=notes,
-                mime_type=mime_type,
-            )
-        except OSError as e:
-            notes.append(f"IO error: {e}")
-            return FileReport(
-                path=original_path,
-                exists=True,
-                size=size,
-                sha256=None,
-                is_binary=None,
-                printable_ratio=None,
-                null_byte_ratio=None,
-                entropy=None,
-                unique_bytes=None,
-                longest_byte_run=None,
-                line_count=None,
-                empty_line_count=None,
-                avg_line_length=None,
-                top_bytes=[],
-                chunk_entropy=[],
-                notes=notes,
-                mime_type=mime_type,
-            )
-        
-        sha256 = hasher.hexdigest()
-        unique_bytes = len(byte_counts)
-        
-        printable_ratio = printable_count / total_bytes_processed if total_bytes_processed > 0 else 0.0
-        null_byte_ratio = null_byte_count / total_bytes_processed if total_bytes_processed > 0 else 0.0
-        
-        total_entropy = self._shannon_entropy_from_counter(byte_counts, total_bytes_processed)
-        
-        is_binary_result = self._guess_binary_from_metrics(printable_ratio, null_byte_ratio)
-        
-        top_bytes = self._top_bytes_from_counter(byte_counts, total_bytes_processed)
-        
-        line_count = None
-        empty_line_count = None
-        avg_line_length = None
-        
-        if not is_binary_result and total_bytes_processed > 0:
-            text_metrics = self._text_metrics_large_file(resolved_path)
-            if text_metrics:
-                line_count = text_metrics["line_count"]
-                empty_line_count = text_metrics["empty_line_count"]
-                avg_line_length = text_metrics["avg_line_length"]
-        
-        self._add_notes(notes, size, total_entropy, null_byte_ratio, is_binary_result, None)
-        notes.append("processed using memory-mapped chunk scanning")
-        if (size + self.chunk_size - 1) // self.chunk_size > 10000:
-            notes.append("chunk entropy output limited to first 10000 chunks")
-        
-        longest_run_result = longest_run if longest_run > 0 else 0
-
-        return FileReport(
-            path=original_path,
-            exists=True,
-            size=size,
-            sha256=sha256,
-            is_binary=is_binary_result,
-            printable_ratio=printable_ratio,
-            null_byte_ratio=null_byte_ratio,
-            entropy=total_entropy,
-            unique_bytes=unique_bytes,
-            longest_byte_run=longest_run_result,
-            line_count=line_count,
-            empty_line_count=empty_line_count,
-            avg_line_length=avg_line_length,
-            top_bytes=top_bytes,
-            chunk_entropy=chunk_entropy_list,
-            notes=notes,
-            mime_type=mime_type,
-        )
-
-    def _detect_mime_type(self, path: str) -> Optional[str]:
-        if not self._check_magic():
-            return None
-        try:
-            import magic
-            return magic.from_file(path, mime=True)
-        except Exception:
-            return None
-
-    def _sha256_bytes(self, data: bytes) -> str:
-        return hashlib.sha256(data).hexdigest()
-
-    def _shannon_entropy(self, data: bytes) -> float:
-        if not data:
-            return 0.0
-
-        counts = Counter(data)
-        total = len(data)
-        return self._shannon_entropy_from_counter(counts, total)
-
-    def _shannon_entropy_from_counter(self, counts: Counter, total: int) -> float:
-        if total == 0:
-            return 0.0
-        
-        entropy = 0.0
-        for count in counts.values():
-            probability = count / total
-            entropy -= probability * math.log2(probability)
-        
-        return min(max(entropy, 0.0), 8.0)
-
-    def _printable_ratio(self, data: bytes) -> float:
-        if not data:
-            return 1.0
-
-        printable = 0
-        for byte in data:
-            if byte in (9, 10, 13) or 32 <= byte <= 126:
-                printable += 1
-
-        return printable / len(data)
-
-    def _guess_binary(self, data: bytes, printable_ratio: Optional[float] = None, null_byte_ratio: Optional[float] = None) -> bool:
-        if not data:
-            return False
-        
-        if printable_ratio is None:
-            printable_ratio = self._printable_ratio(data)
-        
-        if null_byte_ratio is None:
-            null_byte_ratio = data.count(0) / len(data) if data else 0.0
-        
-        return self._guess_binary_from_metrics(printable_ratio, null_byte_ratio)
-
-    def _guess_binary_from_metrics(self, printable_ratio: float, null_byte_ratio: float) -> bool:
-        if null_byte_ratio > 0.005:
-            return True
-        
-        if printable_ratio < 0.85:
-            return True
-        
-        return False
-
-    def _longest_byte_run(self, data: bytes) -> int:
-        if not data:
-            return 0
-
-        longest = 1
-        current = 1
-        previous = data[0]
-
-        for byte in data[1:]:
-            if byte == previous:
-                current += 1
-                if current > longest:
-                    longest = current
-            else:
-                current = 1
-                previous = byte
-
-        return longest
-
-    def _top_bytes(self, data: bytes) -> List[Dict[str, Any]]:
-        if not data:
-            return []
-
-        counts = Counter(data)
-        total = len(data)
-        return self._top_bytes_from_counter(counts, total)
+            with open_regular(path, self.follow_symlinks) as stream:
+                before = os.fstat(stream.fileno())
+                result.size = before.st_size
+                metrics = analyze_stream(stream, self.chunk_size, 10000)
+                after = os.fstat(stream.fileno())
+                if fingerprint(before) != fingerprint(after) or metrics["bytes_processed"] != before.st_size:
+                    result.notes.append("file changed during analysis; results incomplete")
+                    return result
+                result.sha256 = metrics["hashes"]["sha256"]
+                result.entropy = metrics["whole_file_entropy"]
+                result.unique_bytes = len(metrics["counts"])
+                result.longest_byte_run = metrics["longest_run"]
+                result.printable_ratio = metrics["printable_ratio"]
+                result.null_byte_ratio = metrics["null_ratio"]
+                result.is_binary = not metrics["text_like"]
+                if not result.is_binary:
+                    result.line_count = metrics["lines"]
+                    result.empty_line_count = metrics["empty_lines"]
+                    result.avg_line_length = metrics["average_line_length"]
+                result.top_bytes = self._top_bytes_from_counter(metrics["counts"], result.size)
+                result.chunk_entropy = [
+                    ChunkEntropy(x["offset"], x["size"], x["entropy"])
+                    for x in metrics["blocks"]
+                ]
+                self._add_notes(result.notes, result.size, result.entropy,
+                                result.null_byte_ratio, result.is_binary, metrics["head"])
+                if metrics["blocks_omitted"]:
+                    result.notes.append("chunk records limited to first 10000 blocks")
+        except FileNotFoundError:
+            result.exists = False
+            result.notes.append("file does not exist")
+        except (OSError, ValueError) as exc:
+            result.notes.append(f"analysis failed: {exc}")
+        return result
 
     def _top_bytes_from_counter(self, counts: Counter, total: int) -> List[Dict[str, Any]]:
         if not counts or total == 0:
@@ -578,77 +147,6 @@ class FileStructureScanner:
             return "\\x00"
         else:
             return f"\\x{byte_value:02x}"
-
-    def _chunk_entropy(self, data: bytes) -> List[ChunkEntropy]:
-        if not data:
-            return []
-
-        result: List[ChunkEntropy] = []
-        for offset in range(0, len(data), self.chunk_size):
-            chunk = data[offset:offset + self.chunk_size]
-            result.append(
-                ChunkEntropy(
-                    offset=offset,
-                    size=len(chunk),
-                    entropy=self._shannon_entropy(chunk),
-                )
-            )
-        return result
-
-    def _text_metrics(self, data: bytes) -> Dict[str, Any]:
-        try:
-            text = data.decode("utf-8", errors="replace")
-        except Exception:
-            return {
-                "line_count": 0,
-                "empty_line_count": 0,
-                "avg_line_length": 0.0,
-            }
-
-        return self._compute_text_metrics(text)
-
-    def _text_metrics_large_file(self, path: str) -> Optional[Dict[str, Any]]:
-        try:
-            line_count = 0
-            empty_line_count = 0
-            total_line_length = 0
-            
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line_count += 1
-                    stripped = line.strip()
-                    if not stripped:
-                        empty_line_count += 1
-                    total_line_length += len(line.rstrip("\n\r"))
-            
-            if line_count == 0:
-                return None
-            
-            return {
-                "line_count": line_count,
-                "empty_line_count": empty_line_count,
-                "avg_line_length": total_line_length / line_count,
-            }
-        except Exception:
-            return None
-
-    def _compute_text_metrics(self, text: str) -> Dict[str, Any]:
-        lines = text.splitlines()
-        if not lines:
-            return {
-                "line_count": 0,
-                "empty_line_count": 0,
-                "avg_line_length": 0.0,
-            }
-
-        empty_line_count = sum(1 for line in lines if not line.strip())
-        avg_line_length = sum(len(line) for line in lines) / len(lines)
-
-        return {
-            "line_count": len(lines),
-            "empty_line_count": empty_line_count,
-            "avg_line_length": avg_line_length,
-        }
 
     def _add_notes(self, notes: List[str], size: int, entropy: float, null_byte_ratio: float, is_binary: bool, data: Optional[bytes]) -> None:
         if size == 0:
@@ -717,7 +215,9 @@ def format_size(num_bytes: int, binary_units: bool = True) -> str:
 
 
 def print_report(report: FileReport, show_chunks: bool = False, verbose: bool = False, max_chunks: int = 100) -> None:
-    print(f"Path:               {report.path}")
+    print("FILESCAN 2.0 | FILE STRUCTURE OBSERVATORY")
+    print("=" * 64)
+    print(f"Path:               {report.path!r}")
     print(f"Exists:             {report.exists}")
 
     if not report.exists:
@@ -726,6 +226,9 @@ def print_report(report: FileReport, show_chunks: bool = False, verbose: bool = 
         return
 
     print(f"Size:               {report.size} bytes ({format_size(report.size)})")
+    if report.entropy is not None:
+        filled = round(report.entropy * 4)
+        print("Entropy profile:    " + "█" * filled + "░" * (32 - filled))
     
     if report.sha256:
         print(f"SHA256:             {report.sha256}")
@@ -775,7 +278,7 @@ def print_report(report: FileReport, show_chunks: bool = False, verbose: bool = 
             notes_str += f" and {len(report.notes) - 5} more"
         print(f"Notes:              {notes_str}")
 
-    if report.top_bytes and (verbose or len(report.top_bytes) > 0):
+    if report.top_bytes:
         print("\nTop bytes:")
         for item in report.top_bytes:
             char_display = f"'{item['char']}'" if len(item['char']) == 1 else item['char']
@@ -943,9 +446,7 @@ def main() -> int:
 import stat
 import struct
 import zlib
-import statistics
 import fnmatch
-import concurrent.futures
 import datetime
 
 SIGNATURES = (
@@ -997,7 +498,7 @@ def read_extended_attributes(path, follow=True):
         try:
             value = os.getxattr(path, name, follow_symlinks=follow)
             result[name] = {"length": len(value), "sha256": hashlib.sha256(value).hexdigest(),
-                            "preview_hex": value[:64].hex()}
+                            "preview_hex": None}
         except (OSError, TypeError) as exc:
             result[name] = {"error": str(exc)}
     return result
@@ -1024,73 +525,179 @@ def file_metadata(path, follow=True):
     }
 
 
-def hash_file_stream(path, block_size=1024 * 1024):
-    algorithms = {name: hashlib.new(name) for name in ("sha256", "sha512", "blake2b", "md5")}
-    crc = 0
-    count = 0
-    with open(path, "rb") as stream:
-        while True:
-            block = stream.read(block_size)
-            if not block:
-                break
-            count += len(block)
-            crc = zlib.crc32(block, crc)
-            for algorithm in algorithms.values():
-                algorithm.update(block)
-    return {**{name: algorithm.hexdigest() for name, algorithm in algorithms.items()},
-            "crc32": f"{crc:08x}", "bytes_hashed": count}
+@contextmanager
+def open_regular(path, follow=True):
+    """Reject special files without blocking on FIFOs; own the descriptor."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+    if not follow:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
+def fingerprint(info):
+    """Metadata used to detect ordinary concurrent modifications."""
+    return (info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
 
 
 def entropy_from_counts(counts, total):
     if total <= 0:
         return 0.0
-    return -sum((count / total) * math.log2(count / total) for count in counts if count)
+    return -sum((count / total) * math.log2(count / total)
+                for count in counts if count)
 
 
-def scan_blocks(path, block_size=65536, max_blocks=2048):
-    if block_size < 1 or max_blocks < 1:
-        raise ValueError("block size and maximum blocks must be positive")
+class TextMetrics:
+    """Incremental UTF-8 decoding with bounded line state; LF/CRLF lines."""
+
+    def __init__(self):
+        self.decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        self.valid = True
+        self.lines = 0
+        self.empty = 0
+        self.length = 0
+        self.current = 0
+        self.nonspace = False
+        self.trailing_cr = False
+        self.controls = 0
+        self.characters = 0
+
+    def consume(self, data, final=False):
+        if not self.valid:
+            return
+        try:
+            text = self.decoder.decode(data, final=final)
+        except UnicodeDecodeError:
+            self.valid = False
+            return
+        for char in text:
+            self.characters += 1
+            if not char.isprintable() and char not in "\t\r\n":
+                self.controls += 1
+            if char == "\n":
+                self.finish_line()
+            else:
+                self.current += 1
+                self.nonspace |= not char.isspace()
+                self.trailing_cr = char == "\r"
+        if final and self.current:
+            self.finish_line()
+
+    def finish_line(self):
+        self.lines += 1
+        self.empty += not self.nonspace
+        self.length += self.current - int(self.trailing_cr)
+        self.current = 0
+        self.nonspace = False
+        self.trailing_cr = False
+
+    @property
+    def text_like(self):
+        return self.valid and self.controls <= self.characters * 0.01
+
+
+class RunMetrics:
+    """Track repeated bytes, including runs crossing block boundaries."""
+
+    def __init__(self):
+        self.previous = None
+        self.tail = 0
+        self.longest = 0
+
+    def consume(self, data):
+        for match in re.finditer(rb"(.)\1*", data, re.DOTALL):
+            value = match.group(1)
+            length = match.end() - match.start()
+            if match.start() == 0 and value == self.previous:
+                length += self.tail
+            self.longest = max(self.longest, length)
+            self.previous = value
+            self.tail = length
+
+
+def analyze_stream(stream, block_size=65536, max_blocks=2048,
+                   deep=False, do_hash=True):
+    """One content pass, bounded retained block records and full statistics."""
+    if not 1 <= block_size <= 16 * 1024 * 1024:
+        raise ValueError("block size must be between 1 and 16777216")
+    if not 0 <= max_blocks <= 100000:
+        raise ValueError("invalid block retention limit")
+    names = ("sha256", "sha512", "blake2b", "md5") if deep else ("sha256",)
+    hashes = {}
+    if do_hash:
+        for name in names:
+            hashes[name] = hashlib.new(name, usedforsecurity=name != "md5")
+    counts = Counter()
+    text = TextMetrics()
+    runs = RunMetrics()
     blocks = []
-    totals = [0] * 256
-    total_size = 0
-    highest = None
-    lowest = None
-    zero_blocks = 0
-    with open(path, "rb") as stream:
-        index = 0
-        while True:
-            data = stream.read(block_size)
-            if not data:
-                break
-            size = len(data)
-            counts = Counter(data)
-            entropy = entropy_from_counts(counts.values(), size)
-            zeros = counts.get(0, 0)
-            for byte, amount in counts.items():
-                totals[byte] += amount
-            total_size += size
-            if zeros == size:
-                zero_blocks += 1
-            record = {"index": index, "offset": index * block_size, "size": size,
-                      "entropy": round(entropy, 6), "null_ratio": round(zeros / size, 6),
-                      "unique_bytes": len(counts), "sha256": hashlib.sha256(data).hexdigest(),
-                      "compressibility": round(len(zlib.compress(data, 1)) / size, 6)}
-            if highest is None or entropy > highest["entropy"]:
-                highest = record
-            if lowest is None or entropy < lowest["entropy"]:
-                lowest = record
-            if len(blocks) < max_blocks:
-                blocks.append(record)
-            index += 1
-    entropies = [item["entropy"] for item in blocks]
-    return {"block_size": block_size, "block_count": index,
-            "blocks_retained": len(blocks), "blocks_omitted": index - len(blocks),
-            "zero_blocks": zero_blocks, "bytes_processed": total_size,
-            "whole_file_entropy": entropy_from_counts(totals, total_size),
-            "min_entropy_block": lowest, "max_entropy_block": highest,
-            "sample_mean_entropy": statistics.fmean(entropies) if entropies else 0.0,
-            "sample_stddev_entropy": statistics.pstdev(entropies) if len(entropies) > 1 else 0.0,
-            "blocks": blocks}
+    total = index = crc = zero_blocks = 0
+    mean = variance = 0.0
+    highest = lowest = None
+    head = b""
+    while True:
+        data = stream.read(block_size)
+        if not data:
+            break
+        size = len(data)
+        head += data[:max(0, 4096 - len(head))]
+        local = Counter(data)
+        counts.update(local)
+        entropy = entropy_from_counts(local.values(), size)
+        for algorithm in hashes.values():
+            algorithm.update(data)
+        if do_hash and deep:
+            crc = zlib.crc32(data, crc)
+        text.consume(data)
+        runs.consume(data)
+        zero_blocks += local[0] == size
+        record = {
+            "index": index, "offset": total, "size": size,
+            "entropy": entropy, "null_ratio": local[0] / size,
+            "unique_bytes": len(local),
+        }
+        if deep and do_hash:
+            record["sha256"] = hashlib.sha256(data).hexdigest()
+            record["compressibility"] = len(zlib.compress(data, 1)) / size
+        if highest is None or entropy > highest["entropy"]:
+            highest = record
+        if lowest is None or entropy < lowest["entropy"]:
+            lowest = record
+        if len(blocks) < max_blocks:
+            blocks.append(record)
+        total += size
+        index += 1
+        delta = entropy - mean
+        mean += delta / index
+        variance += delta * (entropy - mean)
+    text.consume(b"", final=True)
+    digests = {name: obj.hexdigest() for name, obj in hashes.items()}
+    if do_hash and deep:
+        digests["crc32"] = f"{crc:08x}"
+    printable = sum(counts[i] for i in (*range(32, 127), 9, 10, 13))
+    return {
+        "hashes": digests, "counts": counts, "head": head,
+        "block_size": block_size, "block_count": index,
+        "blocks_retained": len(blocks), "blocks_omitted": index - len(blocks),
+        "zero_blocks": zero_blocks, "bytes_processed": total,
+        "whole_file_entropy": entropy_from_counts(counts.values(), total),
+        "min_entropy_block": lowest, "max_entropy_block": highest,
+        "mean_entropy": mean,
+        "stddev_entropy": math.sqrt(max(0, variance / index)) if index else 0,
+        "blocks": blocks, "longest_run": runs.longest,
+        "printable_ratio": printable / total if total else 1.0,
+        "null_ratio": counts[0] / total if total else 0.0,
+        "text_like": text.text_like, "lines": text.lines,
+        "empty_lines": text.empty,
+        "average_line_length": text.length / text.lines if text.lines else 0.0,
+    }
 
 
 def inspect_elf(path):
@@ -1166,17 +773,20 @@ def sparse_extents(path, max_extents=4096):
             try:
                 data_offset = os.lseek(fd, offset, os.SEEK_DATA)
             except OSError as exc:
-                if exc.errno == 6:
+                if exc.errno == errno.ENXIO:
                     extents.append({"kind": "hole", "start": offset, "end": size})
                     offset = size
                     break
                 raise
             if data_offset > offset:
                 extents.append({"kind": "hole", "start": offset, "end": data_offset})
+            if len(extents) >= max_extents:
+                offset = data_offset
+                break
             try:
                 hole_offset = os.lseek(fd, data_offset, os.SEEK_HOLE)
             except OSError as exc:
-                if exc.errno == 6:
+                if exc.errno == errno.ENXIO:
                     hole_offset = size
                 else:
                     raise
@@ -1193,18 +803,23 @@ def sparse_extents(path, max_extents=4096):
         os.close(fd)
 
 
-def deep_audit(path, block_size=65536, max_blocks=2048, do_hash=True, do_sparse=True):
-    metadata = file_metadata(path)
-    result = {"path": path, "metadata": metadata}
-    if metadata["kind"] != "regular":
+def deep_audit(path, block_size=65536, max_blocks=2048,
+               do_hash=True, do_sparse=True):
+    with open_regular(path) as stream:
+        before = os.fstat(stream.fileno())
+        descriptor_path = f"/proc/self/fd/{stream.fileno()}"
+        metadata = file_metadata(descriptor_path)
+        metrics = analyze_stream(stream, block_size, max_blocks, True, do_hash)
+        result = {"path": path, "metadata": metadata,
+                  "structure": inspect_structure(descriptor_path)}
+        result["hashes"] = metrics.pop("hashes")
+        metrics.pop("head")
+        result["blocks"] = metrics
+        if do_sparse:
+            result["sparse"] = sparse_extents(descriptor_path)
+        result["stable"] = (fingerprint(before) == fingerprint(os.fstat(stream.fileno()))
+                            and metrics["bytes_processed"] == before.st_size)
         return result
-    result["structure"] = inspect_structure(path)
-    result["blocks"] = scan_blocks(path, block_size, max_blocks)
-    if do_hash:
-        result["hashes"] = hash_file_stream(path)
-    if do_sparse:
-        result["sparse"] = sparse_extents(path)
-    return result
 
 
 def compare_files(left, right, block_size=65536, max_differences=64):
@@ -1218,7 +833,9 @@ def compare_files(left, right, block_size=65536, max_differences=64):
     different_blocks = 0
     compared_blocks = 0
     first_difference = None
-    with open(left, "rb") as lf, open(right, "rb") as rf:
+    with open_regular(left) as lf, open_regular(right) as rf:
+        before_left = fingerprint(os.fstat(lf.fileno()))
+        before_right = fingerprint(os.fstat(rf.fileno()))
         while True:
             x = lf.read(block_size)
             y = rf.read(block_size)
@@ -1240,7 +857,9 @@ def compare_files(left, right, block_size=65536, max_differences=64):
                                         "right_sha256": hashlib.sha256(y).hexdigest(),
                                         "left_size": len(x), "right_size": len(y)})
             compared_blocks += 1
-    return {"left": left, "right": right, "left_size": a["size"],
+        stable = (before_left == fingerprint(os.fstat(lf.fileno())) and
+                  before_right == fingerprint(os.fstat(rf.fileno())))
+    return {"stable": stable, "left": left, "right": right, "left_size": a["size"],
             "right_size": b["size"], "identical": different_blocks == 0,
             "compared_blocks": compared_blocks, "different_blocks": different_blocks,
             "first_difference_offset": first_difference,
@@ -1254,7 +873,23 @@ def directory_inventory(root, pattern="*", max_files=10000, follow_symlinks=Fals
     entries = []
     failures = []
     total_size = 0
-    for current, dirs, names in os.walk(root, followlinks=follow_symlinks):
+    if max_files < 1:
+        raise ValueError("max-files must be positive")
+    visited = set()
+    def walk_error(exc):
+        failures.append({"path": exc.filename, "error": str(exc)})
+    for current, dirs, names in os.walk(root, followlinks=follow_symlinks, onerror=walk_error):
+        try:
+            info = os.stat(current)
+            identity = (info.st_dev, info.st_ino)
+        except OSError as exc:
+            walk_error(exc)
+            dirs[:] = []
+            continue
+        if identity in visited:
+            dirs[:] = []
+            continue
+        visited.add(identity)
         dirs.sort()
         names.sort()
         if not follow_symlinks:
@@ -1309,13 +944,100 @@ def advanced_main(argv):
         else:
             result = directory_inventory(args.directory, args.pattern, args.max_files, args.follow_symlinks)
         print(json.dumps(result, indent=2, sort_keys=True))
-        return 0
+        return 3 if result.get("stable") is False else 0
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
 
+class ScannerTests(unittest.TestCase):
+    """Regression tests using isolated temporary files."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+
+    def fixture(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        return str(path)
+
+    def test_empty(self):
+        report = FileStructureScanner().scan(self.fixture("empty", b""))
+        self.assertEqual(report.entropy, 0)
+        self.assertEqual(report.longest_byte_run, 0)
+        self.assertEqual(report.sha256, hashlib.sha256(b"").hexdigest())
+
+    def test_run_boundary(self):
+        path = self.fixture("run", b"abbbbbc")
+        report = FileStructureScanner(chunk_size=2).scan(path)
+        self.assertEqual(report.longest_byte_run, 5)
+
+    def test_unicode(self):
+        path = self.fixture("text", "Žalia\n世界\n\n".encode())
+        report = FileStructureScanner(chunk_size=2).scan(path)
+        self.assertFalse(report.is_binary)
+        self.assertEqual(report.line_count, 3)
+        self.assertEqual(report.empty_line_count, 1)
+
+    def test_uniform_entropy(self):
+        path = self.fixture("uniform", bytes(range(256)))
+        report = FileStructureScanner().scan(path)
+        self.assertAlmostEqual(report.entropy, 8)
+        self.assertEqual(report.unique_bytes, 256)
+
+    def test_missing(self):
+        report = FileStructureScanner().scan(str(self.root / "missing"))
+        self.assertFalse(report.exists)
+
+    def test_fifo(self):
+        path = self.root / "fifo"
+        os.mkfifo(path)
+        report = FileStructureScanner().scan(str(path))
+        self.assertIsNone(report.sha256)
+
+    def test_symlink(self):
+        path = self.fixture("target", b"abc")
+        link = self.root / "link"
+        link.symlink_to(path)
+        report = FileStructureScanner(follow_symlinks=False).scan(str(link))
+        self.assertIsNone(report.sha256)
+
+    def test_audit(self):
+        data = b"abc" * 100
+        result = deep_audit(self.fixture("audit", data), 16, 2)
+        self.assertTrue(result["stable"])
+        self.assertEqual(result["hashes"]["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(result["blocks"]["blocks_retained"], 2)
+        self.assertEqual(result["blocks"]["block_count"], 19)
+
+    def test_compare(self):
+        left = self.fixture("left", b"abcd")
+        right = self.fixture("right", b"abcde")
+        result = compare_files(left, right, 2)
+        self.assertEqual(result["first_difference_offset"], 4)
+        self.assertFalse(result["identical"])
+        self.assertTrue(result["stable"])
+
+    def test_inventory_cycle(self):
+        self.fixture("file", b"a")
+        (self.root / "loop").symlink_to(self.root, target_is_directory=True)
+        result = directory_inventory(str(self.root), follow_symlinks=True)
+        self.assertEqual(len(result["entries"]), 1)
+
+
+def run_tests():
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ScannerTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        raise SystemExit(run_tests())
+    if len(sys.argv) > 1 and sys.argv[1] == "scan":
+        del sys.argv[1]
     if len(sys.argv) > 1 and sys.argv[1] in ("audit", "compare", "inventory"):
         raise SystemExit(advanced_main(sys.argv[1:]))
     raise SystemExit(main())
